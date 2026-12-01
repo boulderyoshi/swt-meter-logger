@@ -113,12 +113,14 @@ let roiProfiles = {
 };
 let activeRoiTarget = 'number';
 
-let changeCheckBusy = false;
-let changeBaseline = null;
-let changeCandidate = null;
-let changeCandidateCount = 0;
-let changeCandidateSince = 0;
-let lastChangeReadAt = 0;
+let changeMonitor = null;
+
+const CHANGE_SAMPLE_MS = 160;
+const CHANGE_SETTLE_MS = 280;
+const CHANGE_CONFIRM_FRAMES = 3;
+const CHANGE_MAX_SHIFT = 4;
+const CHANGE_THRESHOLD = 0.022;
+const CHANGE_STABILITY_THRESHOLD = 0.017;
 
 const records = [];
 const history = [];
@@ -126,8 +128,8 @@ const qrSeen = new Set();
 let cursor = { row: 0, col: 0 };
 
 const changeCanvas = document.createElement('canvas');
-changeCanvas.width = 96;
-changeCanvas.height = 32;
+changeCanvas.width = 192;
+changeCanvas.height = 64;
 
 const qrCanvas = document.createElement('canvas');
 const qrEnhancedCanvas = document.createElement('canvas');
@@ -458,24 +460,6 @@ function updateRoi() {
   els.roiYLabel.textContent = `${settings.roiY}%`;
   els.roiWLabel.textContent = `${settings.roiW}%`;
   els.roiHLabel.textContent = `${settings.roiH}%`;
-
-  if (
-    stream &&
-    readingActive &&
-    settings.scanTarget === 'number' &&
-    settings.readMode === 'auto' &&
-    settings.autoTrigger === 'change'
-  ) {
-    try {
-      changeBaseline = captureFingerprint();
-      changeCandidate = null;
-      changeCandidateCount = 0;
-      changeCandidateSince = 0;
-      lastChangeReadAt = performance.now();
-    } catch (err) {
-      console.debug('baseline reset skipped', err);
-    }
-  }
 }
 
 function outputFull() {
@@ -1214,150 +1198,239 @@ function captureNumericRoi() {
   return els.captureCanvas;
 }
 
-function captureFingerprint() {
-  const rect = getNumericRoiRect();
+function captureFingerprint(source) {
+  const { width, height } = changeCanvas;
+  const rect = source
+    ? { x: 0, y: 0, width: source.width, height: source.height }
+    : getNumericRoiRect();
   const ctx = changeCanvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
 
   ctx.drawImage(
-    els.video,
+    source || els.video,
     rect.x,
     rect.y,
     rect.width,
     rect.height,
     0,
     0,
-    changeCanvas.width,
-    changeCanvas.height
+    width,
+    height
   );
 
-  const data = ctx.getImageData(0, 0, changeCanvas.width, changeCanvas.height).data;
-  const gray = new Float32Array(changeCanvas.width * changeCanvas.height);
+  const data = ctx.getImageData(0, 0, width, height).data;
+  const pixels = new Float32Array(width * height);
   let sum = 0;
 
-  for (let p = 0, i = 0; p < gray.length; p++, i += 4) {
+  for (let p = 0, i = 0; p < pixels.length; p++, i += 4) {
     const value = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    gray[p] = value;
+    pixels[p] = value;
     sum += value;
   }
 
-  const mean = sum / gray.length;
-  for (let i = 0; i < gray.length; i++) gray[i] -= mean;
+  // Smooth in both directions to reduce aliasing when the camera moves slightly.
+  smoothFingerprint(pixels, width, height);
+  // Center the brightness and estimate contrast to tolerate small exposure changes.
+  const mean = sum / pixels.length;
+  let squares = 0;
+  for (let i = 0; i < pixels.length; i++) {
+    pixels[i] -= mean;
+    squares += pixels[i] * pixels[i];
+  }
 
-  return gray;
+  return { pixels, contrast: Math.sqrt(squares / pixels.length) };
 }
 
-function fingerprintDistanceShiftTolerant(a, b, maxShift = 2) {
-  if (!a || !b || a.length !== b.length) return 1;
+function smoothFingerprint(pixels, width, height) {
+  const horizontal = new Float32Array(pixels.length);
+  const radius = 2;
+  const weightSum = (radius + 1) ** 2;
 
-  const width = changeCanvas.width;
-  const height = changeCanvas.height;
-  let best = 1;
-
-  for (let dy = -maxShift; dy <= maxShift; dy++) {
-    const yStart = Math.max(0, -dy);
-    const yEnd = Math.min(height, height - dy);
-
-    for (let dx = -maxShift; dx <= maxShift; dx++) {
-      const xStart = Math.max(0, -dx);
-      const xEnd = Math.min(width, width - dx);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
       let sum = 0;
-      let count = 0;
-
-      for (let y = yStart; y < yEnd; y++) {
-        const aRow = y * width;
-        const bRow = (y + dy) * width;
-
-        for (let x = xStart; x < xEnd; x++) {
-          sum += Math.abs(a[aRow + x] - b[bRow + x + dx]);
-          count += 1;
-        }
+      for (let step = -radius; step <= radius; step++) {
+        const column = Math.max(0, Math.min(x + step, width - 1));
+        sum += pixels[y * width + column] * (radius + 1 - Math.abs(step));
       }
-
-      if (!count) continue;
-      const distance = sum / (count * 255);
-      if (distance < best) best = distance;
+      horizontal[y * width + x] = sum / weightSum;
     }
   }
 
-  return best;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      for (let step = -radius; step <= radius; step++) {
+        const row = Math.max(0, Math.min(y + step, height - 1));
+        sum += horizontal[row * width + x] * (radius + 1 - Math.abs(step));
+      }
+      pixels[y * width + x] = sum / weightSum;
+    }
+  }
 }
 
-function changeThresholds() {
-  return {
-    changed: 0.0055,
-    confirmFrames: 3,
-    settleMs: 280,
-    cooldownMs: 600,
-    maxShift: 2,
+function refineFingerprintOffset(previous, best, next) {
+  const curvature = previous + next - 2 * best;
+  if (curvature <= 0) return 0;
+  return Math.max(-0.5, Math.min(0.5, (previous - next) / (2 * curvature)));
+}
+
+function fingerprintSampler(pixels, width, dx, dy) {
+  const x = Math.floor(dx);
+  const y = Math.floor(dy);
+  const fractionX = dx - x;
+  const fractionY = dy - y;
+  const offset = y * width + x;
+  if (!fractionX && !fractionY) return i => pixels[i + offset];
+
+  return i => {
+    const index = i + offset;
+    const top = pixels[index] * (1 - fractionX) + pixels[index + 1] * fractionX;
+    const bottom = pixels[index + width] * (1 - fractionX) +
+      pixels[index + width + 1] * fractionX;
+    return top * (1 - fractionY) + bottom * fractionY;
   };
 }
 
-function resetChangeCandidate() {
-  changeCandidate = null;
-  changeCandidateCount = 0;
-  changeCandidateSince = 0;
+function fingerprintDistance(frame, reference) {
+  const width = changeCanvas.width;
+  const height = changeCanvas.height;
+  const gain = Math.max(0.77, Math.min(1.30,
+    reference.contrast / Math.max(frame.contrast, 1)
+  ));
+  const a = frame.pixels;
+  const b = reference.pixels;
+  let bestDistance = Infinity;
+  let bestDx = 0;
+  let bestDy = 0;
+
+  // Use the same central area for every alignment so shifting cannot crop out a change.
+  const xEnd = width - CHANGE_MAX_SHIFT;
+  const yEnd = height - CHANGE_MAX_SHIFT;
+  const shiftCount = 2 * CHANGE_MAX_SHIFT + 1;
+  const distances = new Float64Array(shiftCount ** 2);
+  for (let dy = -CHANGE_MAX_SHIFT; dy <= CHANGE_MAX_SHIFT; dy++) {
+    for (let dx = -CHANGE_MAX_SHIFT; dx <= CHANGE_MAX_SHIFT; dx++) {
+      let sum = 0;
+
+      for (let y = CHANGE_MAX_SHIFT; y < yEnd; y += 2) {
+        const aRow = y * width;
+        const bRow = (y + dy) * width;
+
+        for (let x = CHANGE_MAX_SHIFT; x < xEnd; x += 2) {
+          const difference = a[aRow + x] * gain - b[bRow + x + dx];
+          sum += difference * difference;
+        }
+      }
+
+      distances[(dy + CHANGE_MAX_SHIFT) * shiftCount + dx + CHANGE_MAX_SHIFT] = sum;
+      if (sum < bestDistance || (sum === bestDistance && dx === 0 && dy === 0)) {
+        bestDistance = sum;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  // Estimate fractional-pixel motion and sample both images at the same halfway position.
+  const bestIndex = (bestDy + CHANGE_MAX_SHIFT) * shiftCount + bestDx + CHANGE_MAX_SHIFT;
+  if (Math.abs(bestDx) < CHANGE_MAX_SHIFT) {
+    bestDx += refineFingerprintOffset(distances[bestIndex - 1], bestDistance, distances[bestIndex + 1]);
+  }
+  if (Math.abs(bestDy) < CHANGE_MAX_SHIFT) {
+    bestDy += refineFingerprintOffset(
+      distances[bestIndex - shiftCount], bestDistance, distances[bestIndex + shiftCount]
+    );
+  }
+  const sampleFrame = fingerprintSampler(a, width, -bestDx / 2, -bestDy / 2);
+  const sampleReference = fingerprintSampler(b, width, bestDx / 2, bestDy / 2);
+  const edgeStep = 2;
+  const rowStep = edgeStep * width;
+  const margin = Math.ceil(CHANGE_MAX_SHIFT / 2) + edgeStep + 1;
+  const xLimit = width - margin;
+  const yLimit = height - margin;
+  const differences = new Float32Array(width * height);
+  for (let y = margin; y < yLimit; y++) {
+    for (let x = margin; x < xLimit; x++) {
+      const i = y * width + x;
+      const horizontal = (sampleFrame(i + edgeStep) - sampleFrame(i - edgeStep)) * gain -
+        (sampleReference(i + edgeStep) - sampleReference(i - edgeStep));
+      const vertical = (sampleFrame(i + rowStep) - sampleFrame(i - rowStep)) * gain -
+        (sampleReference(i + rowStep) - sampleReference(i - rowStep));
+      differences[i] = Math.max(0, Math.abs(horizontal) - 12, Math.abs(vertical) - 12);
+    }
+  }
+
+  // Compare local edges so gradual lighting and empty space around a digit
+  // have little influence on changes to its strokes or decimal point.
+  const tileSize = 16;
+  const tileStep = 8;
+  let localDifference = 0;
+
+  for (let top = margin; top < yLimit; top += tileStep) {
+    const bottom = Math.min(top + tileSize, yLimit);
+    for (let left = margin; left < xLimit; left += tileStep) {
+      let sum = 0;
+      const right = Math.min(left + tileSize, xLimit);
+      for (let y = top; y < bottom; y++) {
+        for (let x = left; x < right; x++) {
+          sum += differences[y * width + x];
+        }
+      }
+
+      localDifference = Math.max(localDifference, sum);
+    }
+  }
+
+  return localDifference / (tileSize ** 2 * 255);
 }
 
-async function checkDisplayChange() {
-  if (
-    !readingActive ||
-    isQrMode() ||
-    isReading ||
-    changeCheckBusy
-  ) {
+function checkDisplayChange() {
+  const monitor = changeMonitor;
+  if (!monitor || document.hidden || !isCameraConnected()) return;
+
+  const videoTime = els.video.currentTime;
+  if (videoTime === monitor.lastVideoTime) return;
+  monitor.lastVideoTime = videoTime;
+
+  // The first reading establishes the baseline from its own captured image.
+  if (!monitor.baseline) {
+    if (!isReading) void readNumberOnce(monitor);
     return;
   }
 
-  changeCheckBusy = true;
-
+  let fingerprint;
   try {
-    const fp = captureFingerprint();
+    fingerprint = captureFingerprint();
+  } catch {
+    monitor.candidate = null;
+    return;
+  }
+  const now = performance.now();
 
-    if (!changeBaseline) {
-      changeBaseline = fp;
-      resetChangeCandidate();
-      return;
-    }
+  if (fingerprintDistance(fingerprint, monitor.baseline) < CHANGE_THRESHOLD) {
+    monitor.candidate = null;
+    return;
+  }
 
-    const thresholds = changeThresholds();
-    const now = performance.now();
+  const candidate = monitor.candidate;
+  if (
+    !candidate ||
+    now - candidate.lastSeen > 3 * CHANGE_SAMPLE_MS ||
+    fingerprintDistance(fingerprint, candidate.fingerprint) > CHANGE_STABILITY_THRESHOLD
+  ) {
+    monitor.candidate = { fingerprint, since: now, lastSeen: now, frames: 1 };
+    return;
+  }
 
-    if (now - lastChangeReadAt < thresholds.cooldownMs) {
-      return;
-    }
-
-    const delta = fingerprintDistanceShiftTolerant(
-      fp,
-      changeBaseline,
-      thresholds.maxShift
-    );
-
-    if (delta < thresholds.changed) {
-      resetChangeCandidate();
-      return;
-    }
-
-    if (!changeCandidate) {
-      changeCandidate = fp;
-      changeCandidateCount = 1;
-      changeCandidateSince = now;
-      return;
-    }
-
-    changeCandidate = fp;
-    changeCandidateCount += 1;
-
-    if (
-      changeCandidateCount >= thresholds.confirmFrames &&
-      now - changeCandidateSince >= thresholds.settleMs
-    ) {
-      changeBaseline = fp;
-      resetChangeCandidate();
-      lastChangeReadAt = now;
-      await readNumberOnce();
-    }
-  } finally {
-    changeCheckBusy = false;
+  candidate.lastSeen = now;
+  candidate.frames += 1;
+  if (
+    !isReading &&
+    candidate.frames >= CHANGE_CONFIRM_FRAMES &&
+    now - candidate.since >= CHANGE_SETTLE_MS
+  ) {
+    void readNumberOnce(monitor);
   }
 }
 
@@ -1484,29 +1557,7 @@ function normalizeNumberFromOcr(raw) {
   return `${whole}.${padded.slice(splitAt)}`;
 }
 
-function rearmChangeDetectionAfterRead() {
-  const settings = getSettings();
-
-  if (
-    !readingActive ||
-    !isCameraConnected() ||
-    settings.scanTarget !== 'number' ||
-    settings.readMode !== 'auto' ||
-    settings.autoTrigger !== 'change'
-  ) {
-    return;
-  }
-
-  try {
-    changeBaseline = captureFingerprint();
-    resetChangeCandidate();
-    lastChangeReadAt = performance.now();
-  } catch (err) {
-    console.debug('change baseline refresh skipped', err);
-  }
-}
-
-async function readNumberOnce() {
+async function readNumberOnce(monitor = null) {
   if (isReading || !stream) return;
 
   isReading = true;
@@ -1516,11 +1567,18 @@ async function readNumberOnce() {
     setStatus('読み取り中');
 
     const src = captureNumericRoi();
+    if (monitor) {
+      // Consume this scene once, even if OCR finds no value.
+      monitor.baseline = captureFingerprint(src);
+      monitor.candidate = null;
+    }
     const pre = buildAdaptiveBinary(src);
     const canvas = renderOcrCanvas(pre);
 
     const activeWorker = await ensureWorker();
+    if (monitor && monitor !== changeMonitor) return;
     const result = await activeWorker.recognize(canvas);
+    if (monitor && monitor !== changeMonitor) return;
 
     const raw = result?.data?.text ?? '';
     const confidence = Number(result?.data?.confidence ?? 0);
@@ -1544,15 +1602,13 @@ async function readNumberOnce() {
       last.value === value
     ) {
       showReadResult(value, 'number', '変化なし', confidence);
-      rearmChangeDetectionAfterRead();
       return;
     }
 
     pushRecord(value, 'number', 'OK', confidence);
-    rearmChangeDetectionAfterRead();
   } catch (err) {
     console.error(err);
-    setStatus('OCR_ERROR');
+    if (!monitor || monitor === changeMonitor) setStatus('OCR_ERROR');
   } finally {
     isReading = false;
     els.ocrProgress.value = 0;
@@ -2176,16 +2232,10 @@ async function startReading() {
       );
     }
   } else {
-    changeBaseline = captureFingerprint();
-    resetChangeCandidate();
-    lastChangeReadAt = performance.now();
+    changeMonitor = { baseline: null, candidate: null, lastVideoTime: null };
     setStatus('画面変化を監視中');
-
-    await readNumberOnce();
-
-    if (readingActive) {
-      timer = setInterval(checkDisplayChange, 160);
-    }
+    timer = setInterval(checkDisplayChange, CHANGE_SAMPLE_MS);
+    checkDisplayChange();
   }
 }
 
@@ -2196,9 +2246,7 @@ function stopReading(preserveStatus = false) {
   stopQrFrameLoop();
   qrScanBusy = false;
   readingActive = false;
-  changeBaseline = null;
-  resetChangeCandidate();
-  lastChangeReadAt = 0;
+  changeMonitor = null;
 
   if (!preserveStatus) {
     setStatus('読み取り停止');

@@ -7,9 +7,9 @@ This repository is the source of truth for SWT Logger.
 - Repository: `boulderyoshi/swt-meter-logger`
 - Canonical branch: `main`
 - Public app: https://boulderyoshi.github.io/swt-meter-logger/
-- Current public version: **v1.0.10**
+- Current public version: **v1.0.11**
 - UI redesign preview: https://boulderyoshi.github.io/swt-meter-logger/ui-next/
-- UI redesign preview version: **0.1.7**
+- UI redesign preview version: **0.1.8**
 
 Do not treat chat transcripts, downloaded ZIP files, browser caches, or local copies as authoritative if they differ from `main`.
 
@@ -17,7 +17,7 @@ Do not treat chat transcripts, downloaded ZIP files, browser caches, or local co
 
 The first formal public version is complete and deployed through GitHub Pages.
 
-The camera-first UI redesign is being developed separately under `/ui-next/`. The root public app remains the approved v1.0.10 UI until explicit approval to replace it.
+The camera-first UI redesign is being developed separately under `/ui-next/`. The root public app uses the approved public UI until explicit approval to replace it.
 
 The first `ui-next` implementation keeps the existing v1.0.6 reading logic and adds a separate presentation shell:
 
@@ -35,7 +35,7 @@ The first `ui-next` implementation keeps the existing v1.0.6 reading logic and a
 - live ROI sliders auto-save while the camera and yellow frame remain visible
 - default OCR ROI: x 50%, y 30%, width 70%, height 25%
 - default QR ROI: x 50%, y 27%, width 60%, height 35%
-- `ui-next/app.js` is synchronized with the v1.0.10 runtime while keeping preview-isolation changes; OCR / QR / monitoring / CSV behavior is intentionally aligned
+- `ui-next/app.js` is synchronized with the public runtime and keeps its preview-specific settings and camera behavior
 - preview settings use a separate localStorage key, so changing `/ui-next/` settings does not alter the root public app
 - ui-next does not force AF / AE / white-balance modes through `applyConstraints`; Safari camera defaults are preserved to avoid capture interruption and recognition instability
 
@@ -55,7 +55,7 @@ Core functions currently available:
 - Separate numeric / QR read-area profiles
 - Saved settings using browser localStorage
 - Automatic settings persistence with current-settings summary and reset-to-default control
-- Change-triggered monitoring with small-shift tolerance, ~0.3 s persistent-change confirmation, and duplicate-value suppression
+- Change-triggered monitoring with small-shift and exposure tolerance, ~0.3 s stable-change confirmation, and duplicate-value suppression
 - One-column CSV output
 - Table-form CSV output
 - Automatic row / column numbering
@@ -66,7 +66,7 @@ Core functions currently available:
 - Confirmed clear-all reset for recorded readings
 - Camera UI synchronized to actual track and video playback state
 - Destructive confirmations use non-blocking second-tap confirmation to avoid iOS camera suspension
-- Change detection re-baselines after valid OCR to prevent periodic false re-reads
+- Change detection uses the captured OCR image as its baseline and continues checking for stable changes while OCR runs
 - Viewport-level zoom lock for reliable rapid-tap behavior on iPhone Safari
 - iOS share sheet
 - CSV file save
@@ -80,7 +80,7 @@ Core functions currently available:
 - `styles.css` — current public mobile UI
 - `app.js` — current public camera, OCR, QR, output engine, settings, monitoring, CSV logic
 - `ui-next/index.html` — isolated camera-first UI preview
-- `ui-next/app.js` — isolated v1.0.10-aligned runtime for the preview
+- `ui-next/app.js` — isolated runtime for the preview
 - `ui-next/styles.css` — UI redesign presentation layer
 - `ui-next/ui-shell.js` — redesign-only mode switching, settings overlay, result pulse, and bottom-sheet interaction
 - `manifest.webmanifest` — installable web-app metadata

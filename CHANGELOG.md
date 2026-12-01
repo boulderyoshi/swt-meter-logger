@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.11 — 2026-12-01
+
+- Detects localized changes in the numeric reading area after confirming that the new image remains stable for about 0.3 seconds.
+- Continues monitoring while OCR runs and uses the captured OCR image as the comparison baseline. A settled image gets one OCR attempt, including when OCR finds no value.
+- Discards change-triggered OCR results after monitoring is stopped. Applied to both the public app and `/ui-next/`.
+
 ## v1.0.10 — 2026-10-05
 
 - Replaced native `window.confirm()` for destructive actions with a non-blocking second-tap confirmation so iPhone Safari does not suspend the camera during `全削除`.
